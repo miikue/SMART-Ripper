@@ -1,0 +1,2 @@
+pyserial>=3.5
+bk7231tools>=2.1.0
