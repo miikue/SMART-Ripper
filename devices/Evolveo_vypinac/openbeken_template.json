@@ -1,0 +1,14 @@
+{
+  "vendor": "Tuya",
+  "bnum": "CB3S 2-Gang Switch",
+  "version": "1.0.0",
+  "pins": {
+    "14": "Rel;1",
+    "26": "Rel;2",
+    "7": "Btn;1",
+    "10": "Btn;2",
+    "11": "LED;1",
+    "9": "LED;2",
+    "6": "WifiLED_n;0"
+  }
+}

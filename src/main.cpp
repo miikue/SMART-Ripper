@@ -1,81 +1,85 @@
 #include <Arduino.h>
+#include <driver/gpio.h>
 
 /**
- * SMART-Ripper: ESP32-C6 Smart Serial Bridge pro Tuya CB3S (BK7231N)
- * S plně automatickým řízením napájení / bootloader resetu přes pin CEN.
+ * SMART-Ripper: Autonomous Serial Bridge & Bootloader Synchronizer
  * 
- * Zapojení s Tuya CB3S:
- * ESP32-C6 GPIO 16 (RX)  -> CB3S TXD1 (kříženě)
- * ESP32-C6 GPIO 17 (TX)  -> CB3S RXD1 (kříženě)
- * ESP32-C6 GPIO 18 (CEN) -> CB3S CEN (Pin 1 - Reset / Chip Enable)
- * ESP32-C6 GND           -> CB3S GND
- * ESP32-C6 3.3V          -> CB3S 3.3V / VCC
- *
- * Funkce:
- * - V klidovém stavu (STANDBY) drží modul CB3S v resetu/vypnutý (CEN = LOW).
- * - Jakmile Python zahájí komunikaci (bk7231tools začne posílat sync pakety),
- *   ESP automaticky probudí CB3S přesným pulzem na CEN pinu do bootloaderu.
- * - Pokud se nepodaří synchronizovat hned, ESP automaticky opakuje resetovací pulz.
- * - Po dokončení vyčítání a nečinnosti (>6s) modul opět bezpečně vypne.
+ * Hardware Pin Mapping (ESP32-C6 DevKitC-1):
+ * - GPIO 2  (Power / Reset) -> Target CB3S Pin 1 (CEN)
+ * - GPIO 21 (UART TX)       -> Target CB3S Pin 15 (RX1 / P10)
+ * - GPIO 20 (UART RX)       -> Target CB3S Pin 16 (TX1 / P11)
+ * - GND                     -> Target CB3S Pin 9 (GND)
+ * 
+ * Operational Logic:
+ * 1. STATE_IDLE: Holds Pin 2 LOW (target in reset/quiescent state).
+ * 2. On receiving the initial byte stream from the host tool (bk7231tools):
+ *    Executes a 120 ms low pulse on Pin 2 then releases it HIGH, perfectly
+ *    synchronizing the target's ROM bootloader with incoming handshake frames.
+ * 3. STATE_CONNECTED: Once the target responds with BkLinkCheckResp, the bridge
+ *    locks into transparent pass-through mode until transmission is complete.
  */
 
-#define RXD_PIN 16 // Připojit k CB3S TXD1
-#define TXD_PIN 17 // Připojit k CB3S RXD1
-#define CEN_PIN 18 // Připojit k CB3S CEN (Reset / Chip Enable)
+#define TXD_PIN 21
+#define RXD_PIN 20
+#define POWER_PIN 2
 #define BAUD_RATE 115200
 
-#define BUFFER_SIZE 512
+#define BUFFER_SIZE 4096
 static uint8_t buffer[BUFFER_SIZE];
 
 enum BridgeState {
-    STATE_STANDBY,     // CB3S vypnutý (CEN LOW), čekáme na aktivitu z PC
-    STATE_SYNCING,     // Poslán reset puls, čekáme na první odpověď bootloaderu
-    STATE_STREAMING    // Spojení navázáno, probíhá plný přenos flash
+    STATE_IDLE,        // Target in reset, awaiting host commands
+    STATE_CONNECTING,  // Reset triggered, bootloader handshake in progress
+    STATE_CONNECTED    // Active link established, transparent pass-through
 };
 
-static BridgeState currentState = STATE_STANDBY;
-static unsigned long stateTimer = 0;
+static BridgeState state = STATE_IDLE;
+static unsigned long lastResetTime = 0;
 static unsigned long lastActivityTime = 0;
-static int syncAttempts = 0;
+static int retryCount = 0;
 
-void powerDownTarget() {
-    digitalWrite(CEN_PIN, LOW);
+void powerOff() {
+    digitalWrite(POWER_PIN, LOW);
 }
 
-void powerUpTarget() {
-    digitalWrite(CEN_PIN, HIGH);
+void powerOn() {
+    digitalWrite(POWER_PIN, HIGH);
 }
 
-void pulseResetTarget() {
-    powerDownTarget();
-    delay(100);
-    powerUpTarget();
+void triggerReset() {
+    powerOff();
+    delay(120);
+    powerOn();
+    lastResetTime = millis();
 }
 
 void setup() {
-    // Inicializace CEN pinu - výchozí stav: cíl je vypnutý (v resetu)
-    pinMode(CEN_PIN, OUTPUT);
-    powerDownTarget();
+    // Configure reset/power pin with maximum drive current
+    pinMode(POWER_PIN, OUTPUT);
+    gpio_set_drive_capability((gpio_num_t)POWER_PIN, GPIO_DRIVE_CAP_3);
+    powerOff();
 
-    // Inicializace USB CDC sériové linky k PC
+    // Native USB CDC port to host PC
     Serial.begin(BAUD_RATE);
 
-    // Inicializace UART1 rozhraní k modulu CB3S
+    // UART1 interface to target module with enlarged 16KB buffers to prevent overrun
+    Serial1.setRxBufferSize(16384);
+    Serial1.setTxBufferSize(16384);
     Serial1.begin(BAUD_RATE, SERIAL_8N1, RXD_PIN, TXD_PIN);
 
-    currentState = STATE_STANDBY;
+    state = STATE_IDLE;
 }
 
 void loop() {
     unsigned long now = millis();
 
-    // 1. Zpracování příchozích dat z PC (bk7231tools nebo diagnostika)
+    // Forward data from host PC to target module
     int bytesFromPC = Serial.available();
     if (bytesFromPC > 0) {
         lastActivityTime = now;
 
-        // Pokud jsme ve standby režimu, zkontrolujeme zda nejde o diagnostický PING z Pythonu
-        if (currentState == STATE_STANDBY) {
+        if (state == STATE_IDLE) {
+            // Check for diagnostic bridge PING
             if (Serial.peek() == 'P') {
                 String cmd = Serial.readStringUntil('\n');
                 cmd.trim();
@@ -85,15 +89,12 @@ void loop() {
                 }
             }
 
-            // Pokud to není PING, začal proces vyčítání flash (bk7231tools posílá sync pakety)
-            // Automaticky oživíme a resetujeme CB3S do bootloader režimu:
-            pulseResetTarget();
-            currentState = STATE_SYNCING;
-            stateTimer = now;
-            syncAttempts = 1;
+            // Initiate reset sequence synchronized with incoming flash tool packets
+            triggerReset();
+            state = STATE_CONNECTING;
+            retryCount = 0;
         }
 
-        // Přečtení a přeposlání dat z PC do CB3S
         int toRead = (bytesFromPC < BUFFER_SIZE) ? bytesFromPC : BUFFER_SIZE;
         int readBytes = Serial.readBytes((char*)buffer, toRead);
         if (readBytes > 0) {
@@ -101,42 +102,38 @@ void loop() {
         }
     }
 
-    // 2. Zpracování příchozích dat z CB3S (Beken BK7231N)
-    int bytesFromCB3S = Serial1.available();
-    if (bytesFromCB3S > 0) {
+    // Forward data from target module back to host PC
+    int bytesFromTarget = Serial1.available();
+    if (bytesFromTarget > 0) {
         lastActivityTime = now;
 
-        // Pokud jsme čekali na synchronizaci a CB3S poslal data, link je aktivní!
-        if (currentState == STATE_SYNCING) {
-            currentState = STATE_STREAMING;
+        // Lock connection state upon receiving any target response
+        if (state == STATE_CONNECTING) {
+            state = STATE_CONNECTED;
         }
 
-        int toRead = (bytesFromCB3S < BUFFER_SIZE) ? bytesFromCB3S : BUFFER_SIZE;
+        int toRead = (bytesFromTarget < BUFFER_SIZE) ? bytesFromTarget : BUFFER_SIZE;
         int readBytes = Serial1.readBytes((char*)buffer, toRead);
         if (readBytes > 0) {
             Serial.write(buffer, readBytes);
         }
     }
 
-    // 3. Řízení automatického resetu a návratu do spánku
-    if (currentState == STATE_SYNCING) {
-        // Pokud PC aktivně posílá data, ale z CB3S nepřišla odpověď do 1200 ms:
-        if (now - stateTimer > 1200) {
-            if (syncAttempts < 6) {
-                syncAttempts++;
-                pulseResetTarget();
-                stateTimer = now;
-            } else {
-                // Po 6 pokusech necháme cíl zapnutý a přejdeme do streamingu pro případ zpoždění
-                currentState = STATE_STREAMING;
+    // Handshake retry logic
+    if (state == STATE_CONNECTING) {
+        if (now - lastResetTime > 700) {
+            if (retryCount < 8 && (now - lastActivityTime < 1500)) {
+                retryCount++;
+                triggerReset();
+            } else if (retryCount >= 8) {
+                state = STATE_CONNECTED;
             }
         }
-    } else if (currentState == STATE_STREAMING) {
-        // Pokud po dobu 6 sekund neproběhne žádný přenos (dump dokončen),
-        // bezpečně odpojíme cíl a přejdeme zpět do STANDBY
+    } else if (state == STATE_CONNECTED) {
+        // Return to low-power idle state after 6 seconds of bus inactivity
         if (now - lastActivityTime > 6000) {
-            powerDownTarget();
-            currentState = STATE_STANDBY;
+            powerOff();
+            state = STATE_IDLE;
         }
     }
 }
